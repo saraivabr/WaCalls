@@ -18,9 +18,10 @@ import (
 )
 
 type fakeLocalStart struct {
-	callID string
-	to     string
-	call   *fakeLocalCall
+	sessionID string
+	callID    string
+	to        string
+	call      *fakeLocalCall
 }
 
 type fakeLocalBackend struct {
@@ -32,12 +33,12 @@ func newFakeLocalBackend() *fakeLocalBackend {
 	return &fakeLocalBackend{starts: make(chan fakeLocalStart, 8)}
 }
 
-func (f *fakeLocalBackend) StartOutbound(_ context.Context, callID, to string) (localPCMCall, error) {
+func (f *fakeLocalBackend) StartOutbound(_ context.Context, sessionID, callID, to string) (localPCMCall, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
 	localCall := newFakeLocalCall()
-	f.starts <- fakeLocalStart{callID: callID, to: to, call: localCall}
+	f.starts <- fakeLocalStart{sessionID: sessionID, callID: callID, to: to, call: localCall}
 	return localCall, nil
 }
 
@@ -102,11 +103,11 @@ func TestUnixPCMServerEndToEndProtocolAndPermissions(t *testing.T) {
 	}
 	defer conn.Close()
 	writeControlForTest(t, conn, map[string]any{
-		"op": "start", "call_id": "call-123", "to": "+5511999999999",
+		"op": "start", "session_id": "session-123", "call_id": "call-123", "to": "+5511999999999",
 		"sample_rate": 16000, "channels": 1,
 	})
 	started := awaitValue(t, backend.starts)
-	if started.callID != "call-123" || started.to != "+5511999999999" {
+	if started.sessionID != "session-123" || started.callID != "call-123" || started.to != "+5511999999999" {
 		t.Fatalf("unexpected start: %+v", started)
 	}
 
@@ -187,6 +188,42 @@ func TestUnixPCMServerRejectsSecondActiveSessionAndReleasesCapacity(t *testing.T
 	}
 }
 
+func TestUnixPCMServerAllowsTwoDifferentSessionsAndCapsGlobalCapacity(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	backend := newFakeLocalBackend()
+	socketPath := filepath.Join(shortTempDir(t), "run", "wacalls.sock")
+	server := newUnixPCMServer(socketPath, backend, slog.Default())
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	first := dialUnixForTest(t, socketPath)
+	defer first.Close()
+	writeStartForSession(t, first, "session-1", "call-1")
+	firstStart := awaitValue(t, backend.starts)
+	second := dialUnixForTest(t, socketPath)
+	defer second.Close()
+	writeStartForSession(t, second, "session-2", "call-2")
+	secondStart := awaitValue(t, backend.starts)
+	if firstStart.sessionID != "session-1" || secondStart.sessionID != "session-2" {
+		t.Fatalf("unexpected sessions: first=%+v second=%+v", firstStart, secondStart)
+	}
+
+	third := dialUnixForTest(t, socketPath)
+	defer third.Close()
+	writeStartForSession(t, third, "session-3", "call-3")
+	busy := readEventForTest(t, third)
+	if busy.Event != "busy" || busy.Reason != "capacity" {
+		t.Fatalf("unexpected global capacity event: %+v", busy)
+	}
+	writeControlForTest(t, first, map[string]any{"op": "end", "reason": "finished"})
+	writeControlForTest(t, second, map[string]any{"op": "end", "reason": "finished"})
+	awaitValue(t, firstStart.call.ends)
+	awaitValue(t, secondStart.call.ends)
+}
+
 func TestUnixPCMServerRejectsInvalidStartWithoutCallingBackend(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -217,11 +254,11 @@ func TestUnixPCMServerRejectsInvalidStartWithoutCallingBackend(t *testing.T) {
 
 func TestValidateStartCommandRejectsUnsafeCallID(t *testing.T) {
 	for _, callID := range []string{"", "call id", "call\nlog", "chamada/1"} {
-		if err := validateStartCommand(callID, "+5511999999999", 16000, 1); err == nil {
+		if err := validateStartCommand("session-123", callID, "+5511999999999", 16000, 1); err == nil {
 			t.Fatalf("unsafe call ID %q was accepted", callID)
 		}
 	}
-	if err := validateStartCommand("call_123.v1:attempt-2", "+5511999999999", 16000, 1); err != nil {
+	if err := validateStartCommand("session-123", "call_123.v1:attempt-2", "+5511999999999", 16000, 1); err != nil {
 		t.Fatalf("safe call ID rejected: %v", err)
 	}
 }
@@ -471,8 +508,13 @@ func dialUnixForTest(t *testing.T, path string) net.Conn {
 
 func writeStartForTest(t *testing.T, conn net.Conn, callID string) {
 	t.Helper()
+	writeStartForSession(t, conn, "session-1", callID)
+}
+
+func writeStartForSession(t *testing.T, conn net.Conn, sessionID, callID string) {
+	t.Helper()
 	writeControlForTest(t, conn, map[string]any{
-		"op": "start", "call_id": callID, "to": "+5511999999999",
+		"op": "start", "session_id": sessionID, "call_id": callID, "to": "+5511999999999",
 		"sample_rate": 16000, "channels": 1,
 	})
 }

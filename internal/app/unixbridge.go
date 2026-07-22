@@ -63,7 +63,7 @@ type localPCMCall interface {
 }
 
 type localPCMBackend interface {
-	StartOutbound(context.Context, string, string) (localPCMCall, error)
+	StartOutbound(context.Context, string, string, string) (localPCMCall, error)
 }
 
 // unixPCMServer owns a private AF_UNIX listener. It deliberately has no HTTP
@@ -75,7 +75,7 @@ type unixPCMServer struct {
 
 	mu       sync.Mutex
 	listener net.Listener
-	active   *unixPCMConn
+	active   map[string]*unixPCMConn
 	closed   bool
 	wg       sync.WaitGroup
 }
@@ -84,7 +84,7 @@ func newUnixPCMServer(path string, backend localPCMBackend, log *slog.Logger) *u
 	if log == nil {
 		log = slog.Default()
 	}
-	return &unixPCMServer{path: path, backend: backend, log: log}
+	return &unixPCMServer{path: path, backend: backend, log: log, active: make(map[string]*unixPCMConn)}
 }
 
 func (s *unixPCMServer) Start(ctx context.Context) error {
@@ -142,11 +142,14 @@ func (s *unixPCMServer) Close() error {
 	}
 	s.closed = true
 	listener := s.listener
-	active := s.active
+	active := make([]*unixPCMConn, 0, len(s.active))
+	for _, client := range s.active {
+		active = append(active, client)
+	}
 	s.mu.Unlock()
 
-	if active != nil {
-		active.close()
+	for _, client := range active {
+		client.close()
 	}
 	var err error
 	if listener != nil {
@@ -178,20 +181,20 @@ func (s *unixPCMServer) acceptLoop(ctx context.Context, listener net.Listener) {
 	}
 }
 
-func (s *unixPCMServer) claim(client *unixPCMConn) bool {
+func (s *unixPCMServer) claim(client *unixPCMConn, sessionID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.active != nil {
+	if s.closed || len(s.active) >= 2 || s.active[sessionID] != nil {
 		return false
 	}
-	s.active = client
+	s.active[sessionID] = client
 	return true
 }
 
 func (s *unixPCMServer) release(client *unixPCMConn) {
 	s.mu.Lock()
-	if s.active == client {
-		s.active = nil
+	if client.sessionID != "" && s.active[client.sessionID] == client {
+		delete(s.active, client.sessionID)
 	}
 	s.mu.Unlock()
 }
@@ -218,12 +221,13 @@ type unixPCMConn struct {
 	conn   net.Conn
 	log    *slog.Logger
 
-	writeMu sync.Mutex
-	closeMu sync.Once
-	call    localPCMCall
-	callID  string
-	claimed bool
-	ended   bool
+	writeMu   sync.Mutex
+	closeMu   sync.Once
+	call      localPCMCall
+	callID    string
+	sessionID string
+	claimed   bool
+	ended     bool
 }
 
 func (c *unixPCMConn) serve(serverCtx context.Context) {
@@ -291,6 +295,7 @@ func (c *unixPCMConn) handleControl(ctx context.Context, payload []byte) error {
 		var command struct {
 			Op         string `json:"op"`
 			CallID     string `json:"call_id"`
+			SessionID  string `json:"session_id"`
 			To         string `json:"to"`
 			SampleRate int    `json:"sample_rate"`
 			Channels   int    `json:"channels"`
@@ -300,16 +305,17 @@ func (c *unixPCMConn) handleControl(ctx context.Context, payload []byte) error {
 		if err := decoder.Decode(&command); err != nil {
 			return fmt.Errorf("decode start command: %w", err)
 		}
-		if err := validateStartCommand(command.CallID, command.To, command.SampleRate, command.Channels); err != nil {
+		if err := validateStartCommand(command.SessionID, command.CallID, command.To, command.SampleRate, command.Channels); err != nil {
 			return err
 		}
 		c.callID = command.CallID
-		if !c.server.claim(c) {
+		c.sessionID = command.SessionID
+		if !c.server.claim(c, command.SessionID) {
 			_ = c.writeEvent(localCallEvent{Event: "busy", CallID: command.CallID, Reason: "capacity"})
 			return errUnixSessionDone
 		}
 		c.claimed = true
-		localCall, err := c.server.backend.StartOutbound(ctx, command.CallID, command.To)
+		localCall, err := c.server.backend.StartOutbound(ctx, command.SessionID, command.CallID, command.To)
 		if err != nil {
 			c.server.release(c)
 			c.claimed = false
@@ -413,7 +419,10 @@ func (c *unixPCMConn) close() {
 	c.closeMu.Do(func() { _ = c.conn.Close() })
 }
 
-func validateStartCommand(callID, destination string, sampleRate, channels int) error {
+func validateStartCommand(sessionID, callID, destination string, sampleRate, channels int) error {
+	if !validLocalCallID(sessionID) {
+		return errors.New("session_id must contain 1 to 128 safe ASCII characters")
+	}
 	if !validLocalCallID(callID) {
 		return errors.New("call_id must contain 1 to 128 safe ASCII characters")
 	}
@@ -513,13 +522,13 @@ type sessionLocalBackend struct {
 	sessions *SessionManager
 }
 
-func (b sessionLocalBackend) StartOutbound(ctx context.Context, externalCallID, destination string) (localPCMCall, error) {
-	session, err := b.sessions.singleReadySession()
+func (b sessionLocalBackend) StartOutbound(ctx context.Context, sessionID, externalCallID, destination string) (localPCMCall, error) {
+	session, err := b.sessions.readySession(sessionID)
 	if err != nil {
 		return nil, err
 	}
-	if b.sessions.activeCallCount() != 0 {
-		return nil, errors.New("another WhatsApp call is active")
+	if b.sessions.activeCallCount() >= 2 {
+		return nil, errors.New("global WhatsApp call capacity reached")
 	}
 	peer := types.NewJID(normalizePhone(destination), types.DefaultUserServer)
 	managed := newManagedLocalCall(externalCallID)
@@ -535,30 +544,19 @@ func (b sessionLocalBackend) StartOutbound(ctx context.Context, externalCallID, 
 	return managed, nil
 }
 
-func (m *SessionManager) singleReadySession() (*Session, error) {
-	m.mu.RLock()
-	ordered := make([]*Session, 0, len(m.order))
-	for _, id := range m.order {
-		if session := m.sessions[id]; session != nil {
-			ordered = append(ordered, session)
-		}
+func (m *SessionManager) readySession(sessionID string) (*Session, error) {
+	session, ok := m.Get(sessionID)
+	if !ok {
+		return nil, errors.New("WhatsApp session was not found")
 	}
-	m.mu.RUnlock()
-
-	ready := make([]*Session, 0, 1)
-	for _, session := range ordered {
-		info := session.info()
-		if info.Paired && info.State == "open" {
-			ready = append(ready, session)
-		}
+	info := session.info()
+	if !info.Paired || info.State != "open" {
+		return nil, errors.New("WhatsApp session is not paired and ready")
 	}
-	if len(ready) == 0 {
-		return nil, errors.New("no paired WhatsApp session is ready")
+	if session.callCount() != 0 {
+		return nil, errors.New("WhatsApp session already has an active call")
 	}
-	if len(ready) != 1 {
-		return nil, errors.New("exactly one paired WhatsApp session is required")
-	}
-	return ready[0], nil
+	return session, nil
 }
 
 func (m *SessionManager) activeCallCount() int {
